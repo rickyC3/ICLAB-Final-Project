@@ -27,7 +27,7 @@ reg [15:0] rem;
 wire [16:0] rem_sh = {rem, dvd_reg[30]};  //shift left remainder
 wire ge = (rem_sh >= {1'b0, dvs_reg});    //can sub or not
 wire [16:0] rem_sub = rem_sh - {1'b0, dvs_reg};
-wire [15:0] rem_q = (ge) ? rem_sub[15:0] : rem_sh[15:0]; 
+wire [15:0] rem_q = (ge) ? rem_sub[15:0] : rem_sh[15:0];
 
 //busy
 always @(posedge clk) begin
@@ -35,7 +35,7 @@ always @(posedge clk) begin
         busy <= 0;
     end else if (start) begin
         busy <= 1;
-    end else if (busy && (iter_cnt == 5'd30)) begin //iter cnt = 31 -> done
+    end else if (busy && (iter_cnt == 5'd30)) begin //31st iteration (iter_cnt 0~30), done next cycle
         busy <= 0;
     end else begin
         busy <= busy;
@@ -72,9 +72,9 @@ always @(posedge clk) begin
         rem <= 0;
         quotient <= 0;
     end else if (busy) begin
-        dvd_reg <= {dvd_reg[29:0], 1'b0}; //left shift divident
+        dvd_reg <= {dvd_reg[29:0], 1'b0}; //left shift dividend
         rem <= rem_q;
-        quotient <= {quotient[29:0], ge}; //ans in LSB
+        quotient <= {quotient[29:0], ge}; //shift this quotient bit into LSB
     end
 end
 

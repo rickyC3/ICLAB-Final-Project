@@ -1,59 +1,56 @@
 //==================================================================================================
 //  Description: MASTER bias dark flat gain
-//  Date: 2026/12/08
+//  Date: 2026/12/09
 //
-//  input same location
-//  flow
-//  pass 0 1 2 3 4 (PS_...)
-//  PS_BIAS     -> input bias and output median bias
-//  PS_DARK     -> input dart and output median dark
-//  PS_SUM      -> input flat and median bias and do summation
-//  DIVC state  -> each frame RGB inverse
-//  PS_MF       -> input flat and median bias, MUL inv, output main flat(already - bias)
-//  DIVC state  -> main flat inverse inv2
-//  PS_GAIN     -> input main flat and output gain, fhat
-//  FIN state   -> DONE state
+//  common memory interface: single port SRAM, module issues every read / write itself
+//      mem_wen = 0 write, 1 read ; mem_rdata valid 1 cycle after read
+//      mem_addr = {region[25:20], pixel index[19:0]}
 //
-//  out_addr = {region number, pixel index}
-//  memory region number: MBIAS 14、MDARK 1、MFLAT_RAW 15、GAIN 2、FHAT 16
-//  median：odd number take mid point, even number take (a + b) >> 1
-//  in_pix jth frame in [16j+15:16j]
+//  flow (one pass = scan whole image once), per pixel:
+//  PS_BIAS  : read BIAS_0..N-1                 -> median           -> write MBIAS
+//  PS_DARK  : read DARK_0..N-1                 -> median           -> write MDARK
+//  PS_SUM   : read MBIAS, FLAT_0..N-1          -> fc = max(flat - mbias, 0), N x RGB summation
+//  DIVC     : inv[j][c] = 2^30 // max(sum >> sh_c, 1)  (3N divisions)
+//  PS_MF    : read MBIAS, FLAT_0..N-1          -> nf = sat16((fc x inv + 2^15) >> 16)
+//                                              -> mf = median(nf), RGB summation -> write MFLAT_RAW
+//  DIVC     : inv2[c] = 2^28 // max(sum2 >> sh_c, 1)  (3 divisions)
+//  PS_GAIN  : read MFLAT_RAW -> fhat = sat16((mf x inv2 + 2^13) >> 14)
+//                            -> gain = sat16((2^28 + fhat/2) // fhat)  (fhat = 0 -> 65535)
+//                            -> write GAIN, write FHAT
+//
+//  median: odd number take mid point, even number take (a + b) >> 1
 //
 //  Disclosure of External Materials and AI Use:
-//      - Use AI tool (Claude) to rearrange the coding order (preventing LEC take too long time)
+//      - Rearrange the code order by AI tool (avoid LEC takes too long time),
+//        reviewed, commented and verified by the author
 //==================================================================================================
 
 module MASTER #(
     parameter IMG_W = 1024,
     parameter IMG_H = 1024,
-    //# of flat bias dark 
     parameter N_CAL = 5,
-    //write back to main memory region number
+    //read regions
+    parameter R_BIAS0 = 32, //BIAS_j = R_BIAS0 + j
+    parameter R_DARK0 = 42, //DARK_j = R_DARK0 + j
+    parameter R_FLAT0 = 52, //FLAT_j = R_FLAT0 + j
+    //write regions
     parameter R_MBIAS = 14,
     parameter R_MDARK = 1,
-    parameter R_MF = 15,
+    parameter R_MF = 15,    //MFLAT_RAW
     parameter R_GAIN = 2,
     parameter R_FHAT = 16
 )(
     input clk,
     input rst_n,
 
-    input start,
-    output busy,
-    output reg done,
-    output reg [2:0] pass, //which round BIAS or DARK or FLAT..
+    input start,               
+    output busy,               
+    output reg done,           
 
-    input in_valid,
-    output reg in_ready,
-    input [16*N_CAL-1:0] in_pix,
-    input [15:0] in_aux,
-
-    output reg out_valid,
-    input out_ready,
-    output reg [25:0] out_addr,  //{region[25:20], pixel_index[19:0]}
-    output reg [15:0] out_data,  
-    output reg [25:0] out_fhat_addr,  //main flat (not used just verify)
-    output reg [15:0] out_fhat
+    output reg mem_wen,
+    output reg [25:0] mem_addr,  //{region[25:20], pixel index[19:0]}
+    output reg [15:0] mem_wdata,
+    input [15:0] mem_rdata
 );
 //ceiling log2(v) compute localparam
 function integer clog2;
@@ -65,32 +62,41 @@ function integer clog2;
     end
 endfunction
 
-localparam PIX_NUM = IMG_W * IMG_H;  //1024^2
+localparam PIX_NUM = IMG_W * IMG_H;
 localparam LOG_W = clog2(IMG_W);
 //shifting when compute avg.
-localparam SH_RB = clog2(PIX_NUM) - 2; //R、B PIX_NUM/4 pixels 2^18
-localparam SH_G = clog2(PIX_NUM) - 1;  //G PIX_NUM/2 pixels 2^19
-localparam ACC_NUM = 3 * N_CAL;  //# of accumulater 3 color*5 frame
+localparam SH_RB = clog2(PIX_NUM) - 2;   //R、B PIX_NUM/4 pixels
+localparam SH_G = clog2(PIX_NUM) - 1;    //G PIX_NUM/2 pixels
+localparam ACC_NUM = 3 * N_CAL;          //# of accumulators: 3 colors * N_CAL frames
 //region number 32b int to 6b
+localparam [5:0] RG_BIAS0 = R_BIAS0, RG_DARK0 = R_DARK0, RG_FLAT0 = R_FLAT0;
 localparam [5:0] RG_MBIAS = R_MBIAS, RG_MDARK = R_MDARK, RG_MF = R_MF, RG_GAIN = R_GAIN, RG_FHAT = R_FHAT;
 //median
 localparam MED_ODD = N_CAL % 2, MED_H = N_CAL / 2;
-//pass (round) 
+//pass
 localparam PS_BIAS = 3'd0, PS_DARK = 3'd1, PS_SUM = 3'd2, PS_MF = 3'd3, PS_GAIN = 3'd4;
-//FSM 
-localparam IDLE = 4'd0, RUN = 4'd1, MUL = 4'd2, MED = 4'd3, FHAT = 4'd4, DIV_GO = 4'd5,
-           DIV_WAIT = 4'd6, OUT = 4'd7, DIVC_GO = 4'd8, DIVC_WAIT = 4'd9, FIN = 4'd10, DONE = 4'd11;
+//FSM
+localparam IDLE = 4'd0, RD = 4'd1, DRAIN1 = 4'd2, DRAIN2 = 4'd3, CALC = 4'd4, DIV_GO = 4'd5,
+           DIV_WAIT = 4'd6, WR = 4'd7, DIVC_GO = 4'd8, DIVC_WAIT = 4'd9, DONE = 4'd10;
 
 reg [3:0] state, next_state;
+reg [2:0] pass;
 
 reg [19:0] pix_cnt;     //current pixel number
-reg [3:0] mul_cnt;      //PS_MF normalize MUL which frame
-reg [4:0] div_idx;      //DIV PS_SUM 0~3N-1(mul_cnt×3 + color -> inverse)
+reg [3:0] item_cnt;     //which read of this pixel
+reg wr_cnt;             //which write of this pixel
+reg [4:0] div_idx;      //DIVC index: PS_SUM 0~3N-1 (frame*3 + color), PS_MF 0~2 (color)
 reg [1:0] div_c;        //div_idx color 012 RGB
 
-reg [16*N_CAL-1:0] flat_reg;
+//read pipeline: read at t -> mem_rdata at t+1 -> data_reg, processed at t+2
+reg rd_v1;              //mem_rdata valid this cycle
+reg [3:0] rd_item1;
+reg proc_en;            //data_reg valid this cycle
+reg [3:0] proc_item;
+reg [15:0] data_reg;
+
 reg [15:0] mbias_reg, mf_reg, fhat_reg, gain_reg;
-reg [15:0] nf_arr [0:N_CAL-1];
+reg [15:0] val_arr [0:N_CAL-1];   //median input: raw bias/dark, or nf in PS_MF
 
 //acc: PS_SUM stores sum, then inv, acc2 store mf's sum and inv2
 reg [34:0] acc_arr [0:ACC_NUM-1];
@@ -99,9 +105,15 @@ reg [34:0] acc2_arr [0:2];
 //R=0 G=1 B=2 RGGB
 wire row_odd, col_odd;
 wire [1:0] color;
+wire [3:0] flat_idx;
+
+//read / write
+reg [3:0] last_item;
+reg last_wr;
+reg [25:0] rd_addr, wr_addr;
+reg [15:0] wr_data;
 
 //median
-reg [16*N_CAL-1:0] med_vec;
 reg [15:0] med_v [0:N_CAL-1];
 reg [3:0] med_rank [0:N_CAL-1];
 reg [15:0] med_lo, med_hi;
@@ -109,9 +121,7 @@ wire [16:0] med_sum;
 wire [15:0] med;
 
 //computing
-reg [15:0] fc_arr [0:N_CAL-1];
-wire [15:0] flat_sel;
-wire [15:0] fc_mul;
+wire [15:0] fc;
 reg [15:0] mul_a;
 reg [30:0] mul_b;
 wire [46:0] mul_p;
@@ -128,14 +138,11 @@ wire [34:0] div_acc;
 wire [34:0] div_m_tmp;
 wire [15:0] div_m;
 
-wire start_accept = start & (state == IDLE);//one cycle start
-wire in_accept = in_valid & in_ready;
-wire out_free = ~out_valid | out_ready;     //output reg is free
-wire last_pix = (pix_cnt == PIX_NUM - 1);   //last pixel
-wire med_pass = (pass == PS_BIAS) || (pass == PS_DARK); //output median in these states
-//out -> output reg
-wire out_load = ((state == RUN) && in_accept && med_pass) || ((state == OUT) && out_free);
-//last div
+wire start_accept = start & (state == IDLE);   //only accepted in IDLE
+wire last_pix = (pix_cnt == PIX_NUM - 1);
+//pixel finished: PS_SUM after last data processed, others after last write
+wire pix_end = ((state == DRAIN2) && (pass == PS_SUM)) || ((state == WR) && (wr_cnt == last_wr));
+wire pass_end = pix_end & last_pix;
 wire divc_end = (state == DIVC_WAIT) && div_done &&
                 (((pass == PS_SUM) && (div_idx == ACC_NUM - 1)) || ((pass == PS_MF) && (div_idx == 5'd2)));
 integer i, j;
@@ -150,70 +157,62 @@ always @(posedge clk) begin
 end
 //fsm
 always @(*) begin
-    in_ready = 0;
+    mem_wen = 1;
+    mem_addr = 0;
+    mem_wdata = 0;
     done = 0;
     case (state)
         IDLE: begin
-            next_state = (start_accept) ? RUN : IDLE;
+            next_state = (start_accept) ? RD : IDLE;
         end
-        RUN: begin  //BIAS, DARK, SUM, MF
-            case (pass)
-                PS_BIAS, PS_DARK: begin //out is free -> can input
-                    in_ready = out_free;
-                    next_state = RUN;
-                end
-                PS_SUM: begin   //get input till last pixel -> compute sum
-                    in_ready = 1;
-                    next_state = (in_accept && last_pix) ? DIVC_GO : RUN;
-                end
-                PS_MF: begin    //do MUL
-                    in_ready = 1;
-                    next_state = (in_accept) ? MUL : RUN;
-                end
-                default: begin  //PS_GAIN
-                    in_ready = 1;
-                    next_state = (in_accept) ? FHAT : RUN;
-                end
-            endcase
+        RD: begin       //one read per cycle
+            mem_addr = rd_addr;
+            next_state = (item_cnt == last_item) ? DRAIN1 : RD;
         end
-        MUL: begin
-            next_state = (mul_cnt == N_CAL - 1) ? MED : MUL; //finish N frame
+        DRAIN1: begin   //wait last read data
+            next_state = DRAIN2;
         end
-        MED: begin
-            next_state = OUT;   //get nf median and out
-        end
-        FHAT: begin
-            next_state = DIV_GO;  //compute fhat
-        end
-        DIV_GO: begin
-            next_state = DIV_WAIT;  //div start compute gain
-        end
-        DIV_WAIT: begin
-            next_state = (div_done) ? OUT : DIV_WAIT;
-        end
-        OUT: begin //wait output reg free
-            if (out_free) begin
-                if (!last_pix) begin
-                    next_state = RUN;
-                end else begin
-                    next_state = (pass == PS_MF) ? DIVC_GO : FIN;
-                end
+        DRAIN2: begin   //wait last read data processed
+            if (pass == PS_SUM) begin
+                next_state = (!last_pix) ? RD : DIVC_GO;
             end else begin
-                next_state = OUT;
+                next_state = (pass == PS_GAIN) ? CALC : WR;
             end
         end
-        DIVC_GO: begin  //compute inverse 1/RGB
+        CALC: begin     //PS_GAIN: fhat
+            next_state = DIV_GO;
+        end
+        DIV_GO: begin   //div start compute gain
+            next_state = DIV_WAIT;
+        end
+        DIV_WAIT: begin
+            next_state = (div_done) ? WR : DIV_WAIT;
+        end
+        WR: begin       //one write per cycle
+            mem_wen = 0;
+            mem_addr = wr_addr;
+            mem_wdata = wr_data;
+            if (wr_cnt != last_wr) begin
+                next_state = WR;
+            end else if (!last_pix) begin
+                next_state = RD;
+            end else begin
+                case (pass)
+                    PS_MF: next_state = DIVC_GO;
+                    PS_GAIN: next_state = DONE;
+                    default: next_state = RD;      //BIAS -> DARK -> SUM
+                endcase
+            end
+        end
+        DIVC_GO: begin  //compute inverse
             next_state = DIVC_WAIT;
         end
         DIVC_WAIT: begin
             if (div_done) begin
-                next_state = (divc_end) ? RUN : DIVC_GO;
+                next_state = (divc_end) ? RD : DIVC_GO;
             end else begin
                 next_state = DIVC_WAIT;
             end
-        end
-        FIN: begin  //wait last output valid
-            next_state = (out_valid) ? FIN : DONE;
         end
         DONE: begin
             done = 1;
@@ -232,7 +231,7 @@ assign div_start = ((state == DIV_GO) || (state == DIVC_GO)) ? 1 : 0;
 always @(posedge clk) begin
     if (!rst_n || start_accept) begin
         pass <= PS_BIAS;
-    end else if ((state == RUN) && in_accept && last_pix && med_pass) begin
+    end else if (pass_end && ((pass == PS_BIAS) || (pass == PS_DARK))) begin
         pass <= pass + 1;   //BIAS -> DARK -> SUM
     end else if (divc_end) begin
         pass <= pass + 1;   //SUM -> MF -> GAIN
@@ -241,24 +240,70 @@ always @(posedge clk) begin
     end
 end
 
-//pixel cnt: BIAS, DARK, SUM accept input and +1 / MF, GAIN +1 when ouput 
+//each pass: what to read / write
+always @(*) begin
+    rd_addr = 0;
+    last_item = 0;
+    wr_addr = 0;
+    wr_data = 0;
+    last_wr = 0;
+    case (pass)
+        PS_BIAS: begin
+            rd_addr = {RG_BIAS0 + item_cnt, pix_cnt};
+            last_item = N_CAL - 1;
+            wr_addr = {RG_MBIAS, pix_cnt};
+            wr_data = med;
+        end
+        PS_DARK: begin
+            rd_addr = {RG_DARK0 + item_cnt, pix_cnt};
+            last_item = N_CAL - 1;
+            wr_addr = {RG_MDARK, pix_cnt};
+            wr_data = med;
+        end
+        PS_SUM, PS_MF: begin  //item 0: mbias, item 1~N: flat 0~N-1
+            rd_addr = (item_cnt == 0) ? {RG_MBIAS, pix_cnt} : {RG_FLAT0 + item_cnt - 4'd1, pix_cnt};
+            last_item = N_CAL;
+            wr_addr = {RG_MF, pix_cnt};
+            wr_data = med;
+        end
+        default: begin        //PS_GAIN: write gain then fhat
+            rd_addr = {RG_MF, pix_cnt};
+            last_item = 0;
+            wr_addr = (wr_cnt) ? {RG_FHAT, pix_cnt} : {RG_GAIN, pix_cnt};
+            wr_data = (wr_cnt) ? fhat_reg : gain_reg;
+            last_wr = 1;
+        end
+    endcase
+end
+
+//pixel cnt
 always @(posedge clk) begin
     if (!rst_n || start_accept) begin
         pix_cnt <= 0;
-    end else if (((state == RUN) && in_accept && (med_pass || (pass == PS_SUM))) || ((state == OUT) && out_free)) begin
+    end else if (pix_end) begin
         pix_cnt <= (last_pix) ? 0 : (pix_cnt + 1);
     end else begin
         pix_cnt <= pix_cnt;
     end
 end
-//mul cnt
+//item cnt
 always @(posedge clk) begin
     if (!rst_n || start_accept) begin
-        mul_cnt <= 0;
-    end else if (state == MUL) begin
-        mul_cnt <= (mul_cnt == N_CAL - 1) ? 0 : (mul_cnt + 1);
+        item_cnt <= 0;
+    end else if (state == RD) begin
+        item_cnt <= (item_cnt == last_item) ? 0 : (item_cnt + 1);
     end else begin
-        mul_cnt <= mul_cnt;
+        item_cnt <= item_cnt;
+    end
+end
+//write cnt
+always @(posedge clk) begin
+    if (!rst_n || start_accept) begin
+        wr_cnt <= 0;
+    end else if (state == WR) begin
+        wr_cnt <= (wr_cnt == last_wr) ? 0 : (wr_cnt + 1);
+    end else begin
+        wr_cnt <= wr_cnt;
     end
 end
 //div cnt
@@ -275,18 +320,33 @@ always @(posedge clk) begin
     end
 end
 
+//read pipeline
+always @(posedge clk) begin
+    if (!rst_n) begin
+        rd_v1 <= 0;
+        rd_item1 <= 0;
+        proc_en <= 0;
+        proc_item <= 0;
+        data_reg <= 0;
+    end else begin
+        rd_v1 <= (state == RD) ? 1 : 0;
+        rd_item1 <= item_cnt;
+        proc_en <= rd_v1;
+        proc_item <= rd_item1;
+        data_reg <= (rd_v1) ? mem_rdata : data_reg;
+    end
+end
+
 //color
 assign row_odd = pix_cnt[LOG_W];
 assign col_odd = pix_cnt[0];
 assign color = (!row_odd && !col_odd) ? 2'd0 : (row_odd && col_odd) ? 2'd2 : 2'd1;
+assign flat_idx = proc_item - 4'd1;   //PS_SUM, PS_MF: item 1~N -> flat 0~N-1
 
 //median: ranking
 always @(*) begin
-    for (i = 0; i < N_CAL; i = i + 1) begin //choose input
-        med_vec[16*i +: 16] = (pass == PS_MF) ? nf_arr[i] : in_pix[16*i +: 16];
-    end
-    for (i = 0; i < N_CAL; i = i + 1) begin //arr
-        med_v[i] = med_vec[16*i +: 16];
+    for (i = 0; i < N_CAL; i = i + 1) begin
+        med_v[i] = val_arr[i];
     end
     for (i = 0; i < N_CAL; i = i + 1) begin //compute ranking
         med_rank[i] = 0;
@@ -306,48 +366,67 @@ end
 assign med_sum = med_lo + med_hi;
 assign med = (MED_ODD) ? med_hi : med_sum[16:1];   //odd hi=lo / even take lo+hi/2
 
-//flat-bias in PS_SUM use input port fc go summation
-//5 frame
-always @(*) begin
-    for (i = 0; i < N_CAL; i = i + 1) begin
-        fc_arr[i] = (in_pix[16*i +: 16] > in_aux) ? (in_pix[16*i +: 16] - in_aux) : 0; // <0 -> 0
-    end
-end
-//PS_MF mul each frame
-assign flat_sel = flat_reg[16*mul_cnt +: 16]; //choose frame
-assign fc_mul = (flat_sel > mbias_reg) ? (flat_sel - mbias_reg) : 0; //flat - bias 
+//flat - bias
+assign fc = (data_reg > mbias_reg) ? (data_reg - mbias_reg) : 0; // <0 -> 0
 
 always @(*) begin
     if (pass == PS_MF) begin        //fc*inv[j][c] normalize
-        mul_a = fc_mul;
-        mul_b = acc_arr[mul_cnt * 3 + color][30:0];
-    end else begin                  //mf*inv2[c] gain
+        mul_a = fc;
+        mul_b = acc_arr[flat_idx * 3 + color][30:0];
+    end else begin                  //mf*inv2[c] -> fhat
         mul_a = mf_reg;
         mul_b = acc2_arr[color][30:0];
     end
 end
 assign mul_p = mul_a * mul_b;
-assign rnd16 = mul_p + 48'd32768;  //+2^15  quantized
-assign rnd14 = mul_p + 48'd8192;   //+2^13
-//1 in MSB half is saturation, and then >>
+assign rnd16 = mul_p + 48'd32768;  //+2^15 for rounding
+assign rnd14 = mul_p + 48'd8192;   //+2^13 for rounding
+//any 1 above the 16 result bits -> saturate to 65535, else take >> result
 assign nf_q = (|rnd16[47:32]) ? 16'hffff : rnd16[31:16];    //>>16, sat16
 assign q14_q = (|rnd14[47:30]) ? 16'hffff : rnd14[29:14];   //>>14, sat16
 
-//accumlator: PS_SUM N frame each cycle
+//median input: raw bias/dark, or nf
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
-        for (i = 0; i < ACC_NUM; i = i + 1) acc_arr[i] <= 0;  //reset
-    end else if ((state == RUN) && (pass == PS_SUM) && in_accept) begin
-        for (i = 0; i < N_CAL; i = i + 1) acc_arr[i * 3 + color] <= acc_arr[i * 3 + color] + fc_arr[i]; //sum
-    end else if ((state == DIVC_WAIT) && div_done && (pass == PS_SUM)) begin
-        acc_arr[div_idx] <= {4'd0, div_quotient};   //store 1/R inverse
+    if (!rst_n) begin
+        for (i = 0; i < N_CAL; i = i + 1) val_arr[i] <= 0;
+    end else if (proc_en && ((pass == PS_BIAS) || (pass == PS_DARK))) begin
+        val_arr[proc_item] <= data_reg;
+    end else if (proc_en && (pass == PS_MF) && (proc_item != 0)) begin
+        val_arr[flat_idx] <= nf_q;
     end
 end
-//accumlator: PS_MF add flat median, then store inverse
+//mbias: item 0 of PS_SUM, PS_MF
+always @(posedge clk) begin
+    if (!rst_n) begin
+        mbias_reg <= 0;
+    end else if (proc_en && ((pass == PS_SUM) || (pass == PS_MF)) && (proc_item == 0)) begin
+        mbias_reg <= data_reg;
+    end
+end
+//mf: PS_GAIN read
+always @(posedge clk) begin
+    if (!rst_n) begin
+        mf_reg <= 0;
+    end else if (proc_en && (pass == PS_GAIN)) begin
+        mf_reg <= data_reg;
+    end
+end
+
+//accumulator: PS_SUM add fc, then replace sum with 2^30/avg
+always @(posedge clk) begin
+    if (!rst_n || start_accept) begin
+        for (i = 0; i < ACC_NUM; i = i + 1) acc_arr[i] <= 0;
+    end else if (proc_en && (pass == PS_SUM) && (proc_item != 0)) begin
+        acc_arr[flat_idx * 3 + color] <= acc_arr[flat_idx * 3 + color] + fc;
+    end else if ((state == DIVC_WAIT) && div_done && (pass == PS_SUM)) begin
+        acc_arr[div_idx] <= {4'd0, div_quotient};
+    end
+end
+//accumulator: PS_MF add mf per color, then store inv2
 always @(posedge clk) begin
     if (!rst_n || start_accept) begin
         for (i = 0; i < 3; i = i + 1) acc2_arr[i] <= 0;
-    end else if (state == MED) begin
+    end else if ((state == WR) && (pass == PS_MF)) begin
         acc2_arr[color] <= acc2_arr[color] + med;
     end else if ((state == DIVC_WAIT) && div_done && (pass == PS_MF)) begin
         acc2_arr[div_idx] <= {4'd0, div_quotient};
@@ -369,9 +448,9 @@ DIV u_div(
 //choose single flat color sum or main flat color sum
 assign div_acc = (pass == PS_SUM) ? acc_arr[div_idx] : acc2_arr[div_idx];
 assign div_m_tmp = (div_c == 2'd1) ? (div_acc >> SH_G) : (div_acc >> SH_RB);   //avg.
-//cannot divid 0
+//cannot divide by 0
 assign div_m = (div_m_tmp == 0) ? 16'd1 : div_m_tmp[15:0];  //max(m, 1)
-//keep floating point left-shifting first
+//keep fraction bits
 always @(*) begin
     if ((state == DIVC_GO) && (pass == PS_SUM)) begin
         div_dividend = 31'h4000_0000;   //2^30 inv = (1 << 30) single frame flat
@@ -382,43 +461,15 @@ always @(*) begin
     end else begin
         //gain = (1 / (fhat / 2^14)) × 2^14 = 2^28 / fhat
         div_dividend = 31'h1000_0000 + fhat_reg[15:1];  //2^28 + fhat/2
-        div_divisor = fhat_reg;  //fhat = 0 quontient all 1 -> 65535 (/0 = max)
+        div_divisor = fhat_reg;  //fhat = 0 quotient all 1 -> 65535 (/0 = max)
     end
 end
 
-//PS_MF store pixel and bias reg
-always @(posedge clk) begin
-    if (!rst_n) begin
-        flat_reg <= 0;
-        mbias_reg <= 0;
-    end else if ((state == RUN) && (pass == PS_MF) && in_accept) begin
-        flat_reg <= in_pix;
-        mbias_reg <= in_aux;
-    end
-end
-//MUL state store nf (after norm single flat frame)
-always @(posedge clk) begin
-    if (!rst_n) begin
-        for (i = 0; i < N_CAL; i = i + 1) nf_arr[i] <= 0;
-    end else if (state == MUL) begin
-        nf_arr[mul_cnt] <= nf_q;
-    end
-end
-//mf: store median result, or main flat (in_aux)
-always @(posedge clk) begin
-    if (!rst_n) begin
-        mf_reg <= 0;
-    end else if (state == MED) begin
-        mf_reg <= med;
-    end else if ((state == RUN) && (pass == PS_GAIN) && in_accept) begin
-        mf_reg <= in_aux;
-    end
-end
 //fhat
 always @(posedge clk) begin
     if (!rst_n) begin
         fhat_reg <= 0;
-    end else if (state == FHAT) begin
+    end else if (state == CALC) begin
         fhat_reg <= q14_q;
     end
 end
@@ -428,46 +479,6 @@ always @(posedge clk) begin
         gain_reg <= 0;
     end else if ((state == DIV_WAIT) && div_done) begin
         gain_reg <= (|div_quotient[30:16]) ? 16'hffff : div_quotient[15:0];   //sat16
-    end
-end
-
-//output reg
-always @(posedge clk) begin
-    if (!rst_n) begin
-        out_valid <= 0;
-    end else if (out_load) begin
-        out_valid <= 1;
-    end else if (out_ready) begin
-        out_valid <= 0;
-    end
-end
-always @(posedge clk) begin
-    if (!rst_n) begin
-        out_addr <= 0;
-        out_data <= 0;
-        out_fhat_addr <= 0;
-        out_fhat <= 0;
-    end else if (out_load) begin
-        case (pass)
-            PS_BIAS: begin
-                out_addr <= {RG_MBIAS, pix_cnt};
-                out_data <= med;
-            end
-            PS_DARK: begin
-                out_addr <= {RG_MDARK, pix_cnt};
-                out_data <= med;
-            end
-            PS_MF: begin
-                out_addr <= {RG_MF, pix_cnt};
-                out_data <= mf_reg;
-            end
-            default: begin
-                out_addr <= {RG_GAIN, pix_cnt};
-                out_data <= gain_reg;
-            end
-        endcase
-        out_fhat_addr <= {RG_FHAT, pix_cnt};
-        out_fhat <= fhat_reg;
     end
 end
 
