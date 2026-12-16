@@ -8,11 +8,11 @@
 `endif
 
 `ifndef MAX_CYCLE
-    `define MAX_CYCLE 300000000         // timeout, counted from the end of reset
+    `define MAX_CYCLE 2000000000        // timeout, counted from the end of reset
 `endif
 
 `ifndef IMG_W
-    `define IMG_W 1024
+    `define IMG_W 1024                  // DPC and WB only support 1024 x 1024
 `endif
 
 `ifndef IMG_H
@@ -23,24 +23,50 @@
     `define N_CAL 5                     // number of bias / dark / flat frames
 `endif
 
-`ifndef DPC_TH
-    `define DPC_TH 160
+`ifndef N_STACK
+    `define N_STACK 8                   // number of light frames (TEST_ALL)
 `endif
 
 `ifndef ERR_SHOW
     `define ERR_SHOW 10                 // print at most ERR_SHOW errors per region
 `endif
 
+// pattern folders
+`ifndef PAT
+    `define PAT "./pat"                 // single-stage tests
+`endif
+
+`ifndef IO_IN
+    `define IO_IN "./in_out_pat/in_out_pat/input"
+`endif
+
+`ifndef IO_OUT
+    `define IO_OUT "./in_out_pat/in_out_pat/output"
+`endif
+
+// CFG values from Python (WB gain, black point, asinh LUT)
+`ifndef WB_FILE
+    `define WB_FILE "./pat/WB/wb_gain.dat"
+`endif
+
+`ifndef BP_FILE
+    `define BP_FILE "./pat/output/black_point.dat"
+`endif
+
+`ifndef LUT_FILE
+    `define LUT_FILE "./pat/output/asinh_lut.dat"
+`endif
+
 `define PIX_NUM  (`IMG_W*`IMG_H)
 `define REG_SIZE 1048576                // 2^20 words per region
-`define SLOT_NUM (17+3*`N_CAL)          // regions 0~16, BIAS_j, DARK_j, FLAT_j
+`define LIN_END  (21+`N_STACK)          // regions 0 ~ LIN_END-1 : 0~20 + LIGHT_k
+`define SLOT_NUM (`LIN_END+3*`N_CAL)    // + BIAS_j, DARK_j, FLAT_j
 
 module test_top();
 
 //--------------------------------------------------------------------------------------------------
 // Region numbers (address = {region[25:20], pixel index[19:0]}, pixel index = y * W + x)
 //--------------------------------------------------------------------------------------------------
-localparam R_LIGHT     = 0;
 localparam R_MDARK     = 1;
 localparam R_GAIN      = 2;
 localparam R_CAL       = 3;
@@ -57,13 +83,17 @@ localparam R_OUT_B     = 13;
 localparam R_MBIAS     = 14;
 localparam R_MFLAT_RAW = 15;            // not compared
 localparam R_FHAT      = 16;
+localparam R_REF       = 17;            // STACK work regions
+localparam R_ACCL      = 18;
+localparam R_ACCH      = 19;
+localparam R_STK       = 20;            // STACK OUT
+localparam R_LIGHT0    = 21;            // LIGHT_k = 21 + k
 localparam R_BIAS0     = 32;            // BIAS_j = 32 + j
 localparam R_DARK0     = 42;            // DARK_j = 42 + j
 localparam R_FLAT0     = 52;            // FLAT_j = 52 + j
 
 // CFG register addresses
 localparam CFG_RUN_MASK = 10'h000;
-localparam CFG_DPC_TH   = 10'h001;
 localparam CFG_WB_R     = 10'h002;      // WB_R, WB_G, WB_B   : 0x002 ~ 0x004
 localparam CFG_BP_R     = 10'h005;      // BP_R, BP_G, BP_B   : 0x005 ~ 0x007
 localparam CFG_LUT      = 10'h100;      // LUT[0] ~ LUT[256]  : 0x100 ~ 0x200
@@ -85,23 +115,14 @@ wire [25:0] mem_addr;
 wire [15:0] mem_wdata;
 wire [15:0] mem_rdata;
 
-wire lb_ren;                            // active low
-wire [9:0] lb_raddr;
-wire [63:0] lb_rdata;
-wire lb_wen;                            // active low
-wire [9:0] lb_waddr;
-wire [63:0] lb_wdata;
-
 //--------------------------------------------------------------------------------------------------
 // DUT
 //--------------------------------------------------------------------------------------------------
-ASTRO_TOP #(.IMG_W(`IMG_W), .IMG_H(`IMG_H), .N_CAL(`N_CAL)) u_DUT(
+ASTRO_TOP #(.IMG_W(`IMG_W), .IMG_H(`IMG_H), .N_CAL(`N_CAL), .N_STACK(`N_STACK)) u_DUT(
     .clk(clk), .rst_n(rst_n),
     .start(start), .done(done),
     .cfg_we(cfg_we), .cfg_addr(cfg_addr), .cfg_wdata(cfg_wdata),
-    .mem_wen(mem_wen), .mem_addr(mem_addr), .mem_wdata(mem_wdata), .mem_rdata(mem_rdata),
-    .lb_ren(lb_ren), .lb_raddr(lb_raddr), .lb_rdata(lb_rdata),
-    .lb_wen(lb_wen), .lb_waddr(lb_waddr), .lb_wdata(lb_wdata)
+    .mem_wen(mem_wen), .mem_addr(mem_addr), .mem_wdata(mem_wdata), .mem_rdata(mem_rdata)
 );
 
 //--------------------------------------------------------------------------------------------------
@@ -120,14 +141,14 @@ assign mem_rdata = mem_rdata_r;
 function integer slot_of;
     input [5:0] region;
     begin
-        if (region <= 6'd16)
+        if (region < `LIN_END)
             slot_of = region;
         else if ((region >= R_BIAS0) && (region < R_BIAS0 + `N_CAL))
-            slot_of = 17 + (region - R_BIAS0);
+            slot_of = `LIN_END + (region - R_BIAS0);
         else if ((region >= R_DARK0) && (region < R_DARK0 + `N_CAL))
-            slot_of = 17 + `N_CAL + (region - R_DARK0);
+            slot_of = `LIN_END + `N_CAL + (region - R_DARK0);
         else if ((region >= R_FLAT0) && (region < R_FLAT0 + `N_CAL))
-            slot_of = 17 + 2*`N_CAL + (region - R_FLAT0);
+            slot_of = `LIN_END + 2*`N_CAL + (region - R_FLAT0);
         else
             slot_of = -1;
     end
@@ -158,21 +179,6 @@ always @(posedge clk) begin
 end
 
 //--------------------------------------------------------------------------------------------------
-// SRAM_A model (on-chip line buffer of DPC), 1024 x 64 bit, fixed 1-cycle read latency
-//   - lb_ren = 0 : read, lb_rdata is valid one cycle later; otherwise lb_rdata holds
-//   - lb_wen = 0 : write
-//--------------------------------------------------------------------------------------------------
-reg [63:0] sram_a [0:1023];
-reg [63:0] lb_rdata_r;
-
-assign lb_rdata = lb_rdata_r;
-
-always @(posedge clk) begin
-    if (lb_wen === 1'b0) sram_a[lb_waddr] <= lb_wdata;
-    if (lb_ren === 1'b0) lb_rdata_r <= sram_a[lb_raddr];
-end
-
-//--------------------------------------------------------------------------------------------------
 // Clock generation
 //--------------------------------------------------------------------------------------------------
 initial begin
@@ -183,7 +189,7 @@ initial begin
 end
 
 //--------------------------------------------------------------------------------------------------
-// Waveform generation (only with +define+DUMP; the memory models are not dumped)
+// Waveform generation (only with +define+DUMP; the memory model is not dumped)
 //--------------------------------------------------------------------------------------------------
 `ifdef DUMP
 initial begin
@@ -223,15 +229,30 @@ initial begin
 end
 
 //--------------------------------------------------------------------------------------------------
+// Progress: print when each stage of the DUT finishes (simulation only, reads DUT internal signals)
+//--------------------------------------------------------------------------------------------------
+always @(negedge clk) begin
+    if (reset_flag) begin
+        if (u_DUT.done_master  === 1'b1) $display("[cycle %0d] MASTER   done", cycle_cnt);
+        if (u_DUT.done_correct === 1'b1) $display("[cycle %0d] CORRECT  done (frame %0d)", cycle_cnt, u_DUT.frm_k);
+        if (u_DUT.done_dpc     === 1'b1) $display("[cycle %0d] DPC      done (frame %0d)", cycle_cnt, u_DUT.frm_k);
+        if (u_DUT.done_stack   === 1'b1) $display("[cycle %0d] STACK    done (frame %0d)", cycle_cnt, u_DUT.frm_k);
+        if (u_DUT.done_demo    === 1'b1) $display("[cycle %0d] DEMOSAIC done", cycle_cnt);
+        if (u_DUT.wb_one_done  === 1'b1) $display("[cycle %0d] WB       done (ch %0d)", cycle_cnt, u_DUT.wb_ch);
+        if (u_DUT.done_tone    === 1'b1) $display("[cycle %0d] TONEMAP  done", cycle_cnt);
+    end
+end
+
+//--------------------------------------------------------------------------------------------------
 // Tasks: load a region / compare a region / write CFG
 //--------------------------------------------------------------------------------------------------
 reg [15:0] gold_buf [0:`REG_SIZE-1];
-reg [8*80-1:0] fname;
+reg [8*100-1:0] fname;
 integer error_cnt;
 
 task load_region;
     input integer region;
-    input [8*80-1:0] file;
+    input [8*100-1:0] file;
     integer base;
     begin
         base = slot_of(region) * `REG_SIZE;
@@ -239,23 +260,40 @@ task load_region;
     end
 endtask
 
+// bias / dark / flat j = 0 ~ N_CAL-1
+//   use_io = 0 : ./pat/M31_bin (single-stage test), 1 : in_out_pat input (TEST_ALL)
 task load_cal_frames;
+    input use_io;
     integer j;
     begin
         for (j = 0; j < `N_CAL; j = j + 1) begin
-            $sformat(fname, "./pat/M31_bin/bias_%0d.dat", j);
+            if (use_io) $sformat(fname, {`IO_IN, "/bias_%0d.dat"}, j);
+            else        $sformat(fname, {`PAT, "/M31_bin/bias_%0d.dat"}, j);
             load_region(R_BIAS0 + j, fname);
-            $sformat(fname, "./pat/M31_bin/dark_%0d.dat", j);
+            if (use_io) $sformat(fname, {`IO_IN, "/dark_%0d.dat"}, j);
+            else        $sformat(fname, {`PAT, "/M31_bin/dark_%0d.dat"}, j);
             load_region(R_DARK0 + j, fname);
-            $sformat(fname, "./pat/M31_bin/flat_%0d.dat", j);
+            if (use_io) $sformat(fname, {`IO_IN, "/flat_%0d.dat"}, j);
+            else        $sformat(fname, {`PAT, "/M31_bin/flat_%0d.dat"}, j);
             load_region(R_FLAT0 + j, fname);
+        end
+    end
+endtask
+
+// light k = 0 ~ N_STACK-1 (in_out_pat input)
+task load_light_frames;
+    integer k;
+    begin
+        for (k = 0; k < `N_STACK; k = k + 1) begin
+            $sformat(fname, {`IO_IN, "/light_%0d.dat"}, k);
+            load_region(R_LIGHT0 + k, fname);
         end
     end
 endtask
 
 task compare_region;
     input integer region;
-    input [8*80-1:0] file;
+    input [8*100-1:0] file;
     input [8*12-1:0] name;
     integer k, base, region_err;
     begin
@@ -296,65 +334,75 @@ reg [15:0] bp_list [0:2];
 reg [7:0] lut_list [0:256];
 
 initial begin
-    $readmemb("./pat/WB/wb_gain.dat", wb_list);
-    $readmemb("./pat/output/black_point.dat", bp_list);
-    $readmemb("./pat/output/asinh_lut.dat", lut_list);
+    $readmemb(`WB_FILE, wb_list);
+    $readmemb(`BP_FILE, bp_list);
+    $readmemb(`LUT_FILE, lut_list);
 end
 
 //--------------------------------------------------------------------------------------------------
-// Per-stage preload and compare
+// Per-stage compare (single-stage tests, ./pat)
 //--------------------------------------------------------------------------------------------------
 task compare_master;
     begin
-        compare_region(R_MBIAS, "./pat/calibrate/master_bias.dat", "MBIAS");
-        compare_region(R_MDARK, "./pat/calibrate/master_dark.dat", "MDARK");
-        compare_region(R_GAIN,  "./pat/calibrate/gain.dat",        "GAIN");
+        compare_region(R_MBIAS, {`PAT, "/calibrate/master_bias.dat"}, "MBIAS");
+        compare_region(R_MDARK, {`PAT, "/calibrate/master_dark.dat"}, "MDARK");
+        compare_region(R_GAIN,  {`PAT, "/calibrate/gain.dat"},        "GAIN");
         `ifdef CHECK_FHAT
-        compare_region(R_FHAT,  "./pat/calibrate/master_flat.dat", "FHAT");
+        compare_region(R_FHAT,  {`PAT, "/calibrate/master_flat.dat"}, "FHAT");
         `endif
     end
 endtask
 
 task compare_correct;
     begin
-        compare_region(R_CAL, "./pat/light_correct/light_corr_0.dat", "CAL");
+        compare_region(R_CAL, {`PAT, "/light_correct/light_corr_0.dat"}, "CAL");
     end
 endtask
 
 task compare_dpc;
     begin
-        compare_region(R_DPC, "./pat/DPC_fix/light_0.dat", "DPC");
+        compare_region(R_DPC, {`PAT, "/DPC_fix/light_0.dat"}, "DPC");
     end
 endtask
 
 task compare_demo;
     begin
-        compare_region(R_DEMO_R, "./pat/Demosaic/light_0_R.dat", "DEMO_R");
-        compare_region(R_DEMO_G, "./pat/Demosaic/light_0_G.dat", "DEMO_G");
-        compare_region(R_DEMO_B, "./pat/Demosaic/light_0_B.dat", "DEMO_B");
+        compare_region(R_DEMO_R, {`PAT, "/Demosaic/light_0_R.dat"}, "DEMO_R");
+        compare_region(R_DEMO_G, {`PAT, "/Demosaic/light_0_G.dat"}, "DEMO_G");
+        compare_region(R_DEMO_B, {`PAT, "/Demosaic/light_0_B.dat"}, "DEMO_B");
     end
 endtask
 
 task compare_wb;
     begin
-        compare_region(R_WB_R, "./pat/WB/light_0_R.dat", "WB_R");
-        compare_region(R_WB_G, "./pat/WB/light_0_G.dat", "WB_G");
-        compare_region(R_WB_B, "./pat/WB/light_0_B.dat", "WB_B");
+        compare_region(R_WB_R, {`PAT, "/WB/light_0_R.dat"}, "WB_R");
+        compare_region(R_WB_G, {`PAT, "/WB/light_0_G.dat"}, "WB_G");
+        compare_region(R_WB_B, {`PAT, "/WB/light_0_B.dat"}, "WB_B");
     end
 endtask
 
 task compare_tone;
     begin
-        compare_region(R_OUT_R, "./pat/output/light_0_R.dat", "OUT_R");
-        compare_region(R_OUT_G, "./pat/output/light_0_G.dat", "OUT_G");
-        compare_region(R_OUT_B, "./pat/output/light_0_B.dat", "OUT_B");
+        compare_region(R_OUT_R, {`PAT, "/output/light_0_R.dat"}, "OUT_R");
+        compare_region(R_OUT_G, {`PAT, "/output/light_0_G.dat"}, "OUT_G");
+        compare_region(R_OUT_B, {`PAT, "/output/light_0_B.dat"}, "OUT_B");
+    end
+endtask
+
+// whole pipeline: only the final output has a golden
+task compare_all;
+    begin
+        compare_region(R_OUT_R, {`IO_OUT, "/light_0_R.dat"}, "OUT_R");
+        compare_region(R_OUT_G, {`IO_OUT, "/light_0_G.dat"}, "OUT_G");
+        compare_region(R_OUT_B, {`IO_OUT, "/light_0_B.dat"}, "OUT_B");
     end
 endtask
 
 //--------------------------------------------------------------------------------------------------
 // Main flow: preload -> reset -> CFG -> start -> wait done -> compare
+// RUN_MASK: bit0 MASTER, bit1 CORRECT, bit2 DPC, bit3 DEMOSAIC, bit4 WB, bit5 TONEMAP, bit6 STACK
 //--------------------------------------------------------------------------------------------------
-reg [5:0] run_mask;
+reg [6:0] run_mask;
 reg [8*12-1:0] test_name;
 integer i;
 integer start_cycle, run_cycle;
@@ -371,39 +419,40 @@ initial begin
     // 1. Preload
     `ifdef TEST_MASTER
         test_name = "MASTER";
-        run_mask = 6'b000001;
-        load_cal_frames;
+        run_mask = 7'b0000001;
+        load_cal_frames(1'b0);
     `elsif TEST_CORRECT
         test_name = "CORRECT";
-        run_mask = 6'b000010;
-        load_region(R_LIGHT, "./pat/M31_bin/light_0.dat");
-        load_region(R_MDARK, "./pat/calibrate/master_dark.dat");
-        load_region(R_GAIN,  "./pat/calibrate/gain.dat");
+        run_mask = 7'b0000010;
+        load_region(R_LIGHT0, {`PAT, "/M31_bin/light_0.dat"});     // k = 0
+        load_region(R_MDARK,  {`PAT, "/calibrate/master_dark.dat"});
+        load_region(R_GAIN,   {`PAT, "/calibrate/gain.dat"});
     `elsif TEST_DPC
         test_name = "DPC";
-        run_mask = 6'b000100;
-        load_region(R_CAL, "./pat/light_correct/light_corr_0.dat");
+        run_mask = 7'b0000100;
+        load_region(R_CAL, {`PAT, "/light_correct/light_corr_0.dat"});
+        load_region(R_DPC, {`PAT, "/light_correct/light_corr_0.dat"}); // border: CORRECT writes CAL
     `elsif TEST_DEMO
         test_name = "DEMOSAIC";
-        run_mask = 6'b001000;
-        load_region(R_DPC, "./pat/DPC_fix/light_0.dat");
+        run_mask = 7'b0001000;                                      // STACK off: reads region 4
+        load_region(R_DPC, {`PAT, "/DPC_fix/light_0.dat"});
     `elsif TEST_WB
         test_name = "WB";
-        run_mask = 6'b010000;
-        load_region(R_DEMO_R, "./pat/Demosaic/light_0_R.dat");
-        load_region(R_DEMO_G, "./pat/Demosaic/light_0_G.dat");
-        load_region(R_DEMO_B, "./pat/Demosaic/light_0_B.dat");
+        run_mask = 7'b0010000;
+        load_region(R_DEMO_R, {`PAT, "/Demosaic/light_0_R.dat"});
+        load_region(R_DEMO_G, {`PAT, "/Demosaic/light_0_G.dat"});
+        load_region(R_DEMO_B, {`PAT, "/Demosaic/light_0_B.dat"});
     `elsif TEST_TONE
         test_name = "TONEMAP";
-        run_mask = 6'b100000;
-        load_region(R_WB_R, "./pat/WB/light_0_R.dat");
-        load_region(R_WB_G, "./pat/WB/light_0_G.dat");
-        load_region(R_WB_B, "./pat/WB/light_0_B.dat");
+        run_mask = 7'b0100000;
+        load_region(R_WB_R, {`PAT, "/WB/light_0_R.dat"});
+        load_region(R_WB_G, {`PAT, "/WB/light_0_G.dat"});
+        load_region(R_WB_B, {`PAT, "/WB/light_0_B.dat"});
     `elsif TEST_ALL
         test_name = "ALL";
-        run_mask = 6'b111111;
-        load_region(R_LIGHT, "./pat/M31_bin/light_0.dat");
-        load_cal_frames;
+        run_mask = 7'b1111111;
+        load_cal_frames(1'b1);
+        load_light_frames;
     `else
         $display("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
         $display("X                                                                    X");
@@ -415,6 +464,8 @@ initial begin
         $finish;
     `endif
 
+    $display("[preload] %0s patterns loaded, start simulation", test_name);
+
     // 2. Reset
     @(negedge clk); rst_n = 1'b0;
     #(`CYCLE*2)
@@ -423,8 +474,7 @@ initial begin
     repeat(3) @(negedge clk);
 
     // 3. CFG (written before start)
-    cfg_write(CFG_RUN_MASK, {10'b0, run_mask});
-    cfg_write(CFG_DPC_TH, `DPC_TH);
+    cfg_write(CFG_RUN_MASK, {9'b0, run_mask});
     for (i = 0; i < 3; i = i + 1) cfg_write(CFG_WB_R + i, wb_list[i]);
     for (i = 0; i < 3; i = i + 1) cfg_write(CFG_BP_R + i, bp_list[i]);
     for (i = 0; i < 257; i = i + 1) cfg_write(CFG_LUT + i, {8'b0, lut_list[i]});
@@ -460,12 +510,7 @@ initial begin
     `elsif TEST_TONE
         compare_tone;
     `elsif TEST_ALL
-        compare_master;
-        compare_correct;
-        compare_dpc;
-        compare_demo;
-        compare_wb;
-        compare_tone;
+        compare_all;
     `endif
 
     if (illegal_cnt != 0)
@@ -482,7 +527,7 @@ initial begin
         $display("X                                                 X");
         $display("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
     end else begin
-        $display("| Congradulation ~~ ");
+        $display("| Congratulation ~~ ");
         display_image();
     end
 
@@ -495,7 +540,8 @@ begin
     $display("---------------------------- Setting -----------------------------");
     $display("| Image size : %0d x %0d", `IMG_W, `IMG_H);
     $display("| N_CAL      : %0d", `N_CAL);
-    $display("| DPC_TH     : %0d", `DPC_TH);
+    $display("| N_STACK    : %0d", `N_STACK);
+    $display("| CFG files  : %0s, %0s, %0s", `WB_FILE, `BP_FILE, `LUT_FILE);
     `ifdef CHECK_FHAT
     $display("| CHECK_FHAT : on");
     `else
@@ -507,14 +553,14 @@ endtask
 
 task display_image;
 begin
-$display("        .-''''''-.        ");
-$display("      .'          '.      ");
-$display("     /   O      O   \\     ");
-$display("    |                |    ");
-$display("    |      \\__/      |    ");
-$display("     \\              /     ");
-$display("      '.          .'      ");
-$display("        '-......-'        ");
+$display("        .-''''''''-.        ");
+$display("      .'  ^      ^  '.      ");
+$display("     /   (o)    (o)   \\     ");
+$display("    |        __        |    ");
+$display("    |   \\__________/   |    ");
+$display("     \\   \\  \\__/  /   /     ");
+$display("      '. '--------' .'      ");
+$display("        '-........-'        ");
 end
 endtask
 

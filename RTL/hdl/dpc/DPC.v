@@ -338,7 +338,10 @@ module DPC #(
             now_x <= 2; // 2, 2
             now_y <= 2;
         end else begin
-            if (state == WRITE) begin
+            if (state == IDLE && start) begin 
+                now_x <= 2;
+                now_y <= 2;
+            end else if (state == WRITE) begin
                 if (~flag && now_x == SIZE - 3) begin
                     now_x <= now_x;
                     now_y <= now_y + 1;
@@ -367,7 +370,10 @@ module DPC #(
         end else begin
             dx_d <= dx;
             dy_d <= dy;
-            if (state == DUMMY) begin
+            if (state == IDLE && start) begin 
+                dx <= 0;
+                dy <= 0;
+            end else if (state == DUMMY) begin
                 dx <= dx + 1;
                 dy <= dy; 
             end else if (state == INIT) begin
@@ -497,7 +503,9 @@ module DPC #(
             // buf_opr <= 0;
             flag <= 0;
         end else begin
-            if (state == WRITE) begin
+            if (state == IDLE && start) begin
+                flag <= 0;
+            end else if (state == WRITE) begin
                 if (~flag && now_x == SIZE - 3) begin
                     flag <= ~flag;
                 end else if (flag && now_x == 2) begin
