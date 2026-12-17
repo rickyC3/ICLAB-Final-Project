@@ -1,5 +1,5 @@
 //==================================================================================================
-//  File        : TONEMAP.v
+//  File        : TONEMAP.v after opt. 12/17
 //  Description : asinh 
 //                  v = clip(in - BP[c], 0, 16383)
 //                  idx = v >> 6, frac = v & 63
@@ -10,7 +10,10 @@
 
 module TONEMAP #(
     parameter IMG_W = 1024,
-    parameter IMG_H = 1024
+    parameter IMG_H = 1024,
+    //param改到這
+    parameter R_SRC = 6'd8,    // WB_R, WB_G, WB_B = 8, 9, 10     
+    parameter R_DST = 6'd11   // OUT_R, OUT_G, OUT_B = 11, 12, 13
 )(
     input clk,
     input rst_n,
@@ -27,23 +30,38 @@ module TONEMAP #(
     input [257*8-1:0] lut
 );
 
-localparam IDLE  = 3'd0,
-           READ  = 3'd1,
-           LOAD  = 3'd2,
-           LUT   = 3'd3,
-           CAL   = 3'd4,
-           WRITE = 3'd5,
-           DONE  = 3'd6;
+//localparam IDLE  = 3'd0,
+//           READ  = 3'd1,
+//           LOAD  = 3'd2,
+//           LUT   = 3'd3,
+//           CAL   = 3'd4,
+//           WRITE = 3'd5,
+//           DONE  = 3'd6;
+localparam IDLE = 2'd0,
+           BUSY = 2'd1,
+           DONE = 2'd2;
 
-localparam R_SRC = 6'd8;    // WB_R, WB_G, WB_B = 8, 9, 10
-localparam R_DST = 6'd11;   // OUT_R, OUT_G, OUT_B = 11, 12, 13
+
 localparam LAST_IDX = IMG_W * IMG_H - 1;
 
-reg [2:0] state, state_n;
-reg [19:0] idx;     // pixel index
+reg [1:0] state, state_n;
+reg [19:0] rd_idx, wr_idx;     // read and write pixel index
 reg [1:0] ch;       // 0: R, 1: G, 2: B
+reg [2:0] cnt;
+//R R R R W W W W 4pixel 4cycle/pixel
+//cnt k read pixel k
+//cnt k+1 LOAD
+//cnt k+2 LUT
+//cnt k+3 CAL
+//cnt k+4 WRITE
 
-wire last_pix = (idx == LAST_IDX);
+wire wr_last_pix = (wr_idx == LAST_IDX);
+wire write_stage = (state == BUSY) && cnt[2]; //cnt = 4
+wire read_stage = ~cnt[2]; //cnt = 0~3 -> read stage
+//last idx is 1024^2 - 1 -> read at cnt = 3 -> write at cnt = 7;
+wire ch_end = (cnt == 3'd7) && wr_last_pix; //change color
+wire all_end = ch_end && (ch == 2'd2);
+
 
 ///////////////////////////////////////////////////
 // FSM
@@ -59,15 +77,18 @@ end
 always @(*) begin
     state_n = state;
     case (state)
-        IDLE: if (start) state_n = READ;
-        READ: state_n = LOAD;
-        LOAD: state_n = LUT;
-        LUT: state_n = CAL;
-        CAL: state_n = WRITE;
-        WRITE: begin
-            if (last_pix && (ch == 2)) state_n = DONE;
-            else state_n = READ;
-        end
+        //IDLE: if (start) state_n = READ;
+        //READ: state_n = LOAD;
+        //LOAD: state_n = LUT;
+        //LUT: state_n = CAL;
+        //CAL: state_n = WRITE;
+        //WRITE: begin
+        //    if (last_pix && (ch == 2)) state_n = DONE;
+        //    else state_n = READ;
+        //end
+        //DONE: state_n = IDLE;
+        IDLE: if (start) state_n = BUSY;
+        BUSY: if (all_end) state_n = DONE;
         DONE: state_n = IDLE;
         default: state_n = IDLE;
     endcase
@@ -80,20 +101,60 @@ end
 
 always @(posedge clk) begin
     if (~rst_n) begin
-        idx <= 0;
-        ch <= 0;
-    end else if ((state == IDLE) && start) begin
-        idx <= 0;
-        ch <= 0;
-    end else if (state == WRITE) begin
-        if (last_pix) begin
-            idx <= 0;
-            ch <= ch + 1;
-        end else begin
-            idx <= idx + 1;
-        end
+        cnt <= 0;
+    end else if (state == BUSY) begin
+        cnt <= cnt + 1;
+    end else begin
+        cnt <= 0;
     end
 end
+
+always @(posedge clk) begin
+    if (~rst_n) begin
+        rd_idx <= 0;
+    end else if (state != BUSY) begin
+        rd_idx <= 0;
+    end else if (read_stage) begin
+        rd_idx <= (rd_idx == LAST_IDX) ? 20'd0 : rd_idx + 1;
+    end
+end
+
+always @(posedge clk) begin
+    if (~rst_n) begin
+        wr_idx <= 0;
+    end else if (state != BUSY) begin
+        wr_idx <= 0;
+    end else if (write_stage) begin
+        wr_idx <= (wr_idx == LAST_IDX) ? 20'd0 : wr_idx + 1;
+    end
+end
+
+always @(posedge clk) begin
+    if (~rst_n) begin
+        ch <= 0;
+    end else if (state != BUSY) begin
+        ch <= 0;
+    end else if (ch_end) begin
+        ch <= ch + 1;
+    end
+end
+
+//always @(posedge clk) begin
+//    if (~rst_n) begin
+//        idx <= 0;
+//        ch <= 0;
+//    end else if ((state == IDLE) && start) begin
+//        idx <= 0;
+//        ch <= 0;
+//    end else if (state == WRITE) begin
+//        if (last_pix) begin
+//            idx <= 0;
+//            ch <= ch + 1;
+//        end else begin
+//            idx <= idx + 1;
+//        end
+//    end
+//end
 ///////////////////////////////////////////////////
 
 
@@ -124,7 +185,7 @@ reg [13:0] v_r;
 always @(posedge clk) begin
     if (~rst_n) begin
         v_r <= 0;
-    end else if (state == LOAD) begin
+    end else begin  //every cycle update
         v_r <= v_cal;
     end
 end
@@ -146,7 +207,7 @@ always @(posedge clk) begin
         l0_r <= 0;
         diff_r <= 0;
         frac_r <= 0;
-    end else if (state == LUT) begin
+    end else begin //every cycle update
         l0_r <= lut0;
         diff_r <= lut1 - lut0;
         frac_r <= v_r[5:0];
@@ -164,7 +225,7 @@ reg [7:0] out_r;
 always @(posedge clk) begin
     if (~rst_n) begin
         out_r <= 0;
-    end else if (state == CAL) begin
+    end else begin //every cycle update
         out_r <= l0_r + prod[13:6];
     end
 end
@@ -177,8 +238,8 @@ end
 wire [5:0] src_region = R_SRC + ch;
 wire [5:0] dst_region = R_DST + ch;
 
-assign mem_wen = ~(state == WRITE);
-assign mem_addr = (state == WRITE) ? {dst_region, idx} : {src_region, idx};
+assign mem_wen = ~(write_stage);
+assign mem_addr = (write_stage) ? {dst_region, wr_idx} : {src_region, rd_idx};
 assign mem_wdata = {8'd0, out_r};
 
 assign done = (state == DONE);
