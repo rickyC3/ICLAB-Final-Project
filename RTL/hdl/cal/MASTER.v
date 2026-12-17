@@ -137,6 +137,9 @@ wire [30:0] div_quotient;
 wire [34:0] div_acc;
 wire [34:0] div_m_tmp;
 wire [15:0] div_m;
+//low 16b short mode;
+wire div_short;
+wire gain_sat;
 
 wire start_accept = start & (state == IDLE);   //only accepted in IDLE
 wire last_pix = (pix_cnt == PIX_NUM - 1);
@@ -183,7 +186,8 @@ always @(*) begin
             next_state = DIV_GO;
         end
         DIV_GO: begin   //div start compute gain
-            next_state = DIV_WAIT;
+            //GAIN saturation = (fhat <= 1096) -> quotient > 16b -> 65535
+            next_state = (gain_sat) ? WR : DIV_WAIT;
         end
         DIV_WAIT: begin
             next_state = (div_done) ? WR : DIV_WAIT;
@@ -225,7 +229,6 @@ always @(*) begin
 end
 
 assign busy = (state != IDLE) ? 1 : 0;
-assign div_start = ((state == DIV_GO) || (state == DIVC_GO)) ? 1 : 0;
 
 //pass
 always @(posedge clk) begin
@@ -434,6 +437,11 @@ always @(posedge clk) begin
 end
 
 //multi-cycle divider
+//GAIN saturation = (fhat <= 1096) -> quotient > 16b -> 65535
+assign gain_sat = (fhat_reg <= 16'd4096);
+assign div_start = (((state == DIV_GO) && !gain_sat) || (state == DIVC_GO)) ? 1 : 0;
+assign div_short = (state == DIV_GO);
+
 DIV u_div(
     .clk(clk),
     .rst_n(rst_n),
@@ -441,7 +449,8 @@ DIV u_div(
     .done(div_done),
     .dividend(div_dividend),
     .divisor(div_divisor),
-    .quotient(div_quotient)
+    .quotient(div_quotient),
+    .short(div_short)
 );
 
 //div input
@@ -466,6 +475,7 @@ always @(*) begin
 end
 
 //fhat
+
 always @(posedge clk) begin
     if (!rst_n) begin
         fhat_reg <= 0;
@@ -477,8 +487,11 @@ end
 always @(posedge clk) begin
     if (!rst_n) begin
         gain_reg <= 0;
+    end else if ((state == DIV_GO) && gain_sat) begin
+        gain_reg <= 16'd65535;
     end else if ((state == DIV_WAIT) && div_done) begin
-        gain_reg <= (|div_quotient[30:16]) ? 16'hffff : div_quotient[15:0];   //sat16
+        //gain_reg <= (|div_quotient[30:16]) ? 16'hffff : div_quotient[15:0];   //sat16
+        gain_reg <= div_quotient[15:0];
     end
 end
 

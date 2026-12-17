@@ -15,7 +15,9 @@ module DIV(
 
     input [30:0] dividend,
     input [15:0] divisor,
-    output reg [30:0] quotient
+    output reg [30:0] quotient,
+
+    input short //low 16b mode
 );
 
 reg busy;
@@ -43,8 +45,10 @@ always @(posedge clk) begin
 end
 //iter cnt
 always @(posedge clk) begin
-    if (!rst_n || start) begin
+    if (!rst_n) begin
         iter_cnt <= 0;
+    end else if (start) begin
+        iter_cnt <= (short) ? 5'd15 : 5'd0; //short -> only count low 16b quotient
     end else if (busy) begin
         iter_cnt <= iter_cnt + 1;
     end else begin
@@ -67,9 +71,9 @@ always @(posedge clk) begin
         rem <= 0;
         quotient <= 0;
     end else if (start) begin
-        dvd_reg <= dividend;
+        dvd_reg <= (short) ? {dividend[15:0], 15'd0} : dividend;
         dvs_reg <= divisor;
-        rem <= 0;
+        rem <= (short) ? {1'b0, dividend[30:16]} : 16'd0;
         quotient <= 0;
     end else if (busy) begin
         dvd_reg <= {dvd_reg[29:0], 1'b0}; //left shift dividend
