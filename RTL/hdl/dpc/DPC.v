@@ -56,15 +56,17 @@ module DPC #(
 
     // cal median
     reg [15:0] neighbor [0:7];
+    reg [15:0] channel  [0:7];
     wire [15:0] median [0:1];
-    wire [15:0] sort_max, sort_min;
+    reg [15:0] neighbor_max, neighbor_min;
     wire sort_busy, sort_done;
     reg sort_valid;
 
     reg [16:0] RGB_median;
     reg [15:0] RGB_max, RGB_min;
-    reg [16:0] neighbor_median;
-    reg [15:0] neighbor_max, neighbor_min;
+    // reg [16:0] neighbor_median;
+    wire [15:0] sort_max, sort_min;
+    wire [15:0] rgb_max, rgb_min;
 
     wire hot, cold;
     wire [15:0] cold_threshold;
@@ -94,12 +96,23 @@ module DPC #(
         .din6(neighbor[6]),
         .din7(neighbor[7]),
 
+        .ch0(channel[0]),
+        .ch1(channel[1]),
+        .ch2(channel[2]),
+        .ch3(channel[3]),
+        .ch4(channel[4]),
+        .ch5(channel[5]),
+        .ch6(channel[6]),
+        .ch7(channel[7]),
+
         .done(sort_done),
         
         .dout0(sort_min),
-        .dout3(median[0]),
-        .dout4(median[1]),
-        .dout7(sort_max)
+        .chout0(rgb_min),
+        .chout3(median[0]),
+        .chout4(median[1]),
+        .dout7(sort_max),
+        .chout7(rgb_max)
     );
 
     // control signal
@@ -135,18 +148,18 @@ module DPC #(
             end
             CAL_1: begin
                 if (sort_done) begin
-                    next_state = CAL_2;
-                end else begin
-                    next_state = state;
-                end
-            end
-            CAL_2: begin
-                if (sort_done) begin
                     next_state = CAL_3;
                 end else begin
                     next_state = state;
                 end
             end
+            // CAL_2: begin
+            //     if (sort_done) begin
+            //         next_state = CAL_3;
+            //     end else begin
+            //         next_state = state;
+            //     end
+            // end
             CAL_3: begin
                 next_state = WRITE;
             end
@@ -338,7 +351,7 @@ module DPC #(
             now_x <= 2; // 2, 2
             now_y <= 2;
         end else begin
-            if (state == IDLE && start) begin 
+            if (state == IDLE) begin
                 now_x <= 2;
                 now_y <= 2;
             end else if (state == WRITE) begin
@@ -370,7 +383,7 @@ module DPC #(
         end else begin
             dx_d <= dx;
             dy_d <= dy;
-            if (state == IDLE && start) begin 
+            if (state == IDLE) begin
                 dx <= 0;
                 dy <= 0;
             end else if (state == DUMMY) begin
@@ -426,22 +439,21 @@ module DPC #(
         if (~rst_n) begin
             for (ni = 0; ni < 8; ni = ni + 1) begin
                 neighbor[ni] <= 0;
+                channel[ni] <= 0;
             end
             sort_valid <= 0;
         end else begin
             // late 1 cycle
             if (state == CAL_1 && ~sort_busy && ~sort_done) begin
                 sort_valid <= 1;
-                neighbor[0] <= local_buf[0][0];
-                neighbor[1] <= local_buf[0][2];
-                neighbor[2] <= local_buf[0][4];
-                neighbor[3] <= local_buf[2][0];
-                neighbor[4] <= local_buf[2][4];
-                neighbor[5] <= local_buf[4][0];
-                neighbor[6] <= local_buf[4][2];
-                neighbor[7] <= local_buf[4][4];
-            end else if (state == CAL_2 && ~sort_busy && ~sort_done) begin
-                sort_valid <= 1;
+                channel[0] <= local_buf[0][0];
+                channel[1] <= local_buf[0][2];
+                channel[2] <= local_buf[0][4];
+                channel[3] <= local_buf[2][0];
+                channel[4] <= local_buf[2][4];
+                channel[5] <= local_buf[4][0];
+                channel[6] <= local_buf[4][2];
+                channel[7] <= local_buf[4][4];
                 neighbor[0] <= local_buf[1][1];
                 neighbor[1] <= local_buf[1][2];
                 neighbor[2] <= local_buf[1][3];
@@ -450,10 +462,21 @@ module DPC #(
                 neighbor[5] <= local_buf[3][1];
                 neighbor[6] <= local_buf[3][2];
                 neighbor[7] <= local_buf[3][3];
+            // end else if (state == CAL_2 && ~sort_busy && ~sort_done) begin
+            //     sort_valid <= 1;
+            //     neighbor[0] <= local_buf[1][1];
+            //     neighbor[1] <= local_buf[1][2];
+            //     neighbor[2] <= local_buf[1][3];
+            //     neighbor[3] <= local_buf[2][1];
+            //     neighbor[4] <= local_buf[2][3];
+            //     neighbor[5] <= local_buf[3][1];
+            //     neighbor[6] <= local_buf[3][2];
+            //     neighbor[7] <= local_buf[3][3];
             end else begin
                 sort_valid <= 0;
                 for (ni = 0; ni < 8; ni = ni + 1) begin
                     neighbor[ni] <= 16'hffff;
+                    channel[ni] <= 16'hffff;
                 end
             end
         end
@@ -462,7 +485,7 @@ module DPC #(
     always @(posedge clk) begin
         if (~rst_n) begin
             RGB_median <= 0;
-            neighbor_median <= 0;
+            // neighbor_median <= 0;
             RGB_max <= 0;
             RGB_min <= 0;
             neighbor_max <= 0;
@@ -471,21 +494,21 @@ module DPC #(
         end else begin
             if (state == CAL_1) begin
                 RGB_median <= (median[0] + median[1]) / 2;
-                RGB_max <= sort_max;
-                RGB_min <= sort_min;
-                neighbor_max <= neighbor_max;
-                neighbor_min <= neighbor_min;
-                neighbor_median <= neighbor_median;
-            end else if (state == CAL_2) begin
-                neighbor_median <= (median[0] + median[1]) / 2;
-                RGB_median <= RGB_median;
-                RGB_max <= RGB_max;
-                RGB_min <= RGB_min;
+                RGB_max <= rgb_max;
+                RGB_min <= rgb_min;
                 neighbor_max <= sort_max;
                 neighbor_min <= sort_min;
+                // neighbor_median <= neighbor_median;
+            // end else if (state == CAL_2) begin
+            //     neighbor_median <= (median[0] + median[1]) / 2;
+            //     RGB_median <= RGB_median;
+            //     RGB_max <= RGB_max;
+            //     RGB_min <= RGB_min;
+            //     neighbor_max <= sort_max;
+            //     neighbor_min <= sort_min;
             end else begin
                 RGB_median <= RGB_median;
-                neighbor_median <= neighbor_median;
+                // neighbor_median <= neighbor_median;
                 RGB_max <= RGB_max;
                 RGB_min <= RGB_min;
                 neighbor_max <= neighbor_max;
@@ -503,7 +526,7 @@ module DPC #(
             // buf_opr <= 0;
             flag <= 0;
         end else begin
-            if (state == IDLE && start) begin
+            if (state == IDLE) begin
                 flag <= 0;
             end else if (state == WRITE) begin
                 if (~flag && now_x == SIZE - 3) begin
