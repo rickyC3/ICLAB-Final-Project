@@ -32,12 +32,11 @@ localparam [5:0] R_LIGHT  = 6'd0,   // CORRECT reads LIGHT from region 0, remapp
 //                       bit6 STACK
 // 0x001       (reserved, DPC threshold is the parameter DPC_TH)
 // 0x002~0x004 WB_R, WB_G, WB_B   (Q2.14)
-// 0x005~0x007 BP_R, BP_G, BP_B
+// 0x005~0x007 (reserved, black point is computed inside TONEMAP)
 // 0x100~0x200 LUT[0] ~ LUT[256]  (8 bit)
 
 reg [6:0] run_mask;
 reg [15:0] wb_r, wb_g, wb_b;
-reg [15:0] bp_r, bp_g, bp_b;
 reg [257*8-1:0] lut_flat;           // {LUT[256], ..., LUT[1], LUT[0]}, LUT[k] = lut_flat[8k+7:8k]
 
 wire [9:0] lut_idx = cfg_addr - 10'h100;
@@ -48,9 +47,6 @@ always @(posedge clk) begin
         wb_r <= 0;
         wb_g <= 0;
         wb_b <= 0;
-        bp_r <= 0;
-        bp_g <= 0;
-        bp_b <= 0;
         lut_flat <= 0;
     end else if (~cfg_we) begin
         case (cfg_addr)
@@ -58,9 +54,6 @@ always @(posedge clk) begin
             10'h002: wb_r <= cfg_wdata;
             10'h003: wb_g <= cfg_wdata;
             10'h004: wb_b <= cfg_wdata;
-            10'h005: bp_r <= cfg_wdata;
-            10'h006: bp_g <= cfg_wdata;
-            10'h007: bp_b <= cfg_wdata;
             default: begin
                 if ((cfg_addr >= 10'h100) && (cfg_addr <= 10'h200)) begin
                     lut_flat[lut_idx*8 +: 8] <= cfg_wdata[7:0];
@@ -355,7 +348,6 @@ TONEMAP #(.IMG_W(IMG_W), .IMG_H(IMG_H)) u_tonemap(
     .clk(clk), .rst_n(rst_n),
     .start(start_tone), .done(done_tone),
     .mem_wen(wen_tone), .mem_addr(addr_tone), .mem_wdata(wdata_tone), .mem_rdata(mem_rdata),
-    .bp_r(bp_r), .bp_g(bp_g), .bp_b(bp_b),
     .lut(lut_flat)
 );
 ///////////////////////////////////////////////////

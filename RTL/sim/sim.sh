@@ -21,7 +21,8 @@ set OPT = ""
 # set OPT = "$OPT +define+MAX_CYCLE=2000000000" # timeout in cycles (default 2000000000)
 # ---------- CFG files ----------
 # default WB_FILE = ./pat/WB/wb_gain.dat (camera as-shot WB, same values for in_out_pat)
-# BP / LUT for TEST_ALL: made together with in_out_pat (comment these 2 lines for TEST_TONE)
+# LUT (CFG) and BP (only checked, BP is computed inside TONEMAP) for TEST_ALL, made together with
+# in_out_pat
 set OPT = "$OPT"' +define+BP_FILE="./in_out_pat/in_out_pat/input/black_point.dat"'
 set OPT = "$OPT"' +define+LUT_FILE="./in_out_pat/in_out_pat/input/asinh_lut.dat"'
 

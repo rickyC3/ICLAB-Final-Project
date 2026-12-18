@@ -44,7 +44,8 @@
     `define IO_OUT "./in_out_pat/in_out_pat/output"
 `endif
 
-// CFG values from Python (WB gain, black point, asinh LUT)
+// CFG values from Python (WB gain, asinh LUT)
+// BP_FILE is not written to CFG: only used to check the black point computed inside TONEMAP
 `ifndef WB_FILE
     `define WB_FILE "./pat/WB/wb_gain.dat"
 `endif
@@ -95,7 +96,7 @@ localparam R_FLAT0     = 52;            // FLAT_j = 52 + j
 // CFG register addresses
 localparam CFG_RUN_MASK = 10'h000;
 localparam CFG_WB_R     = 10'h002;      // WB_R, WB_G, WB_B   : 0x002 ~ 0x004
-localparam CFG_BP_R     = 10'h005;      // BP_R, BP_G, BP_B   : 0x005 ~ 0x007
+                                        // 0x005 ~ 0x007 reserved (black point inside TONEMAP)
 localparam CFG_LUT      = 10'h100;      // LUT[0] ~ LUT[256]  : 0x100 ~ 0x200
 
 //--------------------------------------------------------------------------------------------------
@@ -340,6 +341,30 @@ initial begin
 end
 
 //--------------------------------------------------------------------------------------------------
+// Black point check: when TONEMAP starts mapping a color, compare its BP with BP_FILE
+// (simulation only, reads TONEMAP internal signals; state 7 = MAP)
+//--------------------------------------------------------------------------------------------------
+reg tone_map_d;
+
+initial tone_map_d = 1'b0;
+
+always @(negedge clk) begin
+    if (reset_flag) begin
+        if ((u_DUT.u_tonemap.state == 4'd7) && ~tone_map_d) begin
+            if (u_DUT.u_tonemap.bp_sel === bp_list[u_DUT.u_tonemap.ch]) begin
+                $display("[cycle %0d] TONEMAP  BP ch %0d = %0d (match)", cycle_cnt,
+                         u_DUT.u_tonemap.ch, u_DUT.u_tonemap.bp_sel);
+            end else begin
+                $display("X  [cycle %0d] TONEMAP  BP ch %0d = %0d, golden = %0d", cycle_cnt,
+                         u_DUT.u_tonemap.ch, u_DUT.u_tonemap.bp_sel, bp_list[u_DUT.u_tonemap.ch]);
+                error_cnt = error_cnt + 1;
+            end
+        end
+        tone_map_d = (u_DUT.u_tonemap.state == 4'd7);
+    end
+end
+
+//--------------------------------------------------------------------------------------------------
 // Per-stage compare (single-stage tests, ./pat)
 //--------------------------------------------------------------------------------------------------
 task compare_master;
@@ -476,7 +501,6 @@ initial begin
     // 3. CFG (written before start)
     cfg_write(CFG_RUN_MASK, {9'b0, run_mask});
     for (i = 0; i < 3; i = i + 1) cfg_write(CFG_WB_R + i, wb_list[i]);
-    for (i = 0; i < 3; i = i + 1) cfg_write(CFG_BP_R + i, bp_list[i]);
     for (i = 0; i < 257; i = i + 1) cfg_write(CFG_LUT + i, {8'b0, lut_list[i]});
     @(negedge clk);
     cfg_we = 1'b1;
@@ -541,7 +565,8 @@ begin
     $display("| Image size : %0d x %0d", `IMG_W, `IMG_H);
     $display("| N_CAL      : %0d", `N_CAL);
     $display("| N_STACK    : %0d", `N_STACK);
-    $display("| CFG files  : %0s, %0s, %0s", `WB_FILE, `BP_FILE, `LUT_FILE);
+    $display("| CFG files  : %0s, %0s", `WB_FILE, `LUT_FILE);
+    $display("| BP check   : %0s", `BP_FILE);
     `ifdef CHECK_FHAT
     $display("| CHECK_FHAT : on");
     `else
