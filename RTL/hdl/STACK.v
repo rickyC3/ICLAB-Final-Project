@@ -1,5 +1,5 @@
 //==================================================================================================
-//  Description: star alignment + stacking (before DEMOSAIC)
+//  Description: star alignment + stacking (before DEMOSAIC) 12/18 pipeline opt.
 //  Date: 2026/12/15
 //
 //  one start = one frame
@@ -71,7 +71,7 @@ reg [4:0] frm_cnt;  //which frame 0 ~ N_STACK-1
 //---------------------------------------------------------------- SUM
 reg [19:0] pix_cnt;   //SUM and ACC pixel num
 reg [39:0] sum_reg;   //sum of all pixels
-wire [21:0] bg = sum_reg >> SH_BG;
+wire [21:0] bg = sum_reg[SH_BG+21:SH_BG];  //spyglass not shift overflow
 wire [22:0] thr = bg + STAR_TH;  //threshold value
 
 //---------------------------------------------------------------- DET
@@ -124,11 +124,14 @@ reg [4:0] min_idx;
 reg [17:0] min_p;
 
 //---------------------------------------------------------------- VOTE/PEAK
-reg [8:0] hist [0:H_SIZE-1];//直方圖
+//reg [8:0] hist [0:H_SIZE-1];//直方圖
+//12/18: max is 16 vote
+reg [4:0] hist [0:H_SIZE-1];   //[8:0]->[4:0] 12/18
+reg [4:0] best;                //[8:0]->[4:0] 12/18
 reg [4:0] vi, vj;   //prev star i, cur star j
 reg [8:0] h_idx;    //PEAK scan index
 reg [4:0] hy, hx;   //PEAK position
-reg [8:0] best;     //highest vote
+//reg [8:0] best;     //highest vote
 reg [4:0] best_hy, best_hx;
 reg signed [7:0] sy, sx;    //shift vs frame 0 (light plane)
 //shift dy dx
@@ -147,25 +150,49 @@ reg [1:0] item_cnt;  //0 src, 1 ACClow 16b, 2 ACChigh
 reg [1:0] wr_cnt;    //write time (REF ACCL ACCH) or (ACCL ACCH) or OUT
 reg [15:0] val_reg, accl_reg, acch_reg;
 
+//--------------------12/18: read write pipeline------------------------//
+reg [19:0] rd_pix;  //pix_cnt = wr_idx
+reg rd_done;
+reg rd_acc1;    //last read -> reg
+reg acc_l1, acc_l2;  //last read 2 cycle
+reg [15:0] wr_reg;
+reg [LOG_N+15:0] wr_acc;
+//--------------------12/18: read write pipeline------------------------//
+
 //first and last frame
 wire first_frm = (frm_cnt == 0);
 wire last_frm = (frm_cnt == N_STACK - 1);
-wire [19:0] row = pix_cnt >> LOG_W;
-wire [19:0] col = pix_cnt & (IMG_W - 1);
+//wire [19:0] row = pix_cnt >> LOG_W;
+//wire [19:0] col = pix_cnt & (IMG_W - 1);
+wire [19:0] row = rd_pix >> LOG_W;
+wire [19:0] col = rd_pix & (IMG_W - 1);
 //算出平移後要讀取的位置 = (y + 2sy, x + 2sx)
 wire signed [12:0] src_y = $signed({1'b0, row[11:0]}) + (sy <<< 1);
 wire signed [12:0] src_x = $signed({1'b0, col[11:0]}) + (sx <<< 1);
 //in range ?
 wire src_ok = (src_y >= 0) && (src_y < IMG_H) && (src_x >= 0) && (src_x < IMG_W);
 wire [19:0] src_idx = (src_y[11:0] << LOG_W) | src_x[11:0]; //2d to 1d
-wire [1:0] acc_last_item = (first_frm) ? 2'd0 : 2'd2;   //frame 0: no acc to read
+
+
+wire last_pix = (pix_cnt == PIX_NUM - 1);
+//--------------------12/18: read write pipeline------------------------//
+wire need_acch = (frm_cnt >= 2);  //need to read ACCH
+wire [1:0] acc_last_item = (first_frm) ? 2'd0 : (need_acch) ? 2'd2 : 2'd1;  //acch read 1 more cycle
+wire [1:0] acc_last_wr = (last_frm) ? 2'd0 : 2'd1;  //last frame write 1 region else write 2 region
+//last frame write OUT
+//else write {REF, ACCL, 0} or {ACCL ACCH} 
+wire [LOG_N+15:0] acc_old = (first_frm) ? 0 : 
+                            {((need_acch) ? acch_reg[LOG_N-1:0] : {LOG_N{1'b0}}), accl_reg};
+wire rd_last = (rd_pix == PIX_NUM - 1);
+wire [3:0] acc_after_wr_state = (last_pix) ? DONE : (rd_done) ? ACC_W : ACC_RD;
+//last pix go DONE, rd_done go WRITE or READ
+
+//wire [1:0] acc_last_item = (first_frm) ? 2'd0 : 2'd2;   //frame 0: no acc to read
 //frame 0 write 3 region
 //frame N-1 write OUT
 //else write ACCL ACCH
-wire [1:0] acc_last_wr = (first_frm) ? 2'd2 : (last_frm) ? 2'd0 : 2'd1;
-wire [LOG_N+15:0] acc_old = (first_frm) ? 0 : {acch_reg[LOG_N-1:0], accl_reg};
-wire [LOG_N+15:0] acc_new = acc_old + val_reg;
-wire last_pix = (pix_cnt == PIX_NUM - 1);
+//wire [1:0] acc_last_wr = (first_frm) ? 2'd2 : (last_frm) ? 2'd0 : 2'd1;
+//wire [LOG_N+15:0] acc_old = (first_frm) ? 0 : {acch_reg[LOG_N-1:0], accl_reg};
 
 wire start_accept = start & (state == IDLE);
 integer i;
@@ -227,15 +254,23 @@ always @(*) begin
         end
         ACC_RD: begin
             //read src and ACCL, ACCH
-            case (item_cnt)
-                2'd0: mem_addr = (src_ok) ? {RG_IN, src_idx} : {RG_REF, pix_cnt};
-                2'd1: mem_addr = {RG_ACCL, pix_cnt};
-                default: mem_addr = {RG_ACCH, pix_cnt};
+            case (item_cnt)  //change to rd_pix
+                2'd0: mem_addr = (src_ok) ? {RG_IN, src_idx} : {RG_REF, rd_pix};
+                2'd1: mem_addr = {RG_ACCL, rd_pix};
+                default: mem_addr = {RG_ACCH, rd_pix};
             endcase
-            next_state = (item_cnt == acc_last_item) ? ACC_W : ACC_RD;
+            //next_state = (item_cnt == acc_last_item) ? ACC_W : ACC_RD;
+            if (item_cnt != acc_last_item) begin
+                next_state = ACC_RD;
+            end else begin
+                next_state = (rd_pix == 0) ? ACC_W : ACC_WR;
+                //first pixel go to wait
+                //else go to WRITE (write previous pixel and wait current pixel)
+            end
         end
         ACC_W: begin    //last read data
-            next_state = ACC_WR;
+            //next_state = ACC_WR;
+            next_state = (rd_done) ? ACC_WR : ACC_RD; //not read done back to RD
         end
         ACC_WR: begin //write
             mem_wen = 0;
@@ -243,29 +278,35 @@ always @(*) begin
                 case (wr_cnt)
                     2'd0: begin
                         mem_addr = {RG_REF, pix_cnt};
-                        mem_wdata = val_reg;
+                        //mem_wdata = val_reg;
+                        mem_wdata = wr_reg;
                     end
                     2'd1: begin
                         mem_addr = {RG_ACCL, pix_cnt};
-                        mem_wdata = acc_new[15:0];
+                        //mem_wdata = acc_new[15:0];
+                        mem_wdata = wr_acc[15:0];
                     end
                     default: begin
                         mem_addr = {RG_ACCH, pix_cnt};
-                        mem_wdata = acc_new >> 16;
+                        //mem_wdata = acc_new >> 16;
+                        mem_wdata = {{(16-LOG_N){1'b0}}, wr_acc[LOG_N+15:16]}; //spyglass not warning
                     end
                 endcase
             end else if (last_frm) begin  //OUT
                 mem_addr = {RG_OUT, pix_cnt};
-                mem_wdata = acc_new >> LOG_N;
+                mem_wdata = wr_acc[LOG_N+15:LOG_N]; //spyglass not warning
             end else begin //ACCL, ACCH
                 mem_addr = (wr_cnt == 0) ? {RG_ACCL, pix_cnt} : {RG_ACCH, pix_cnt};
-                mem_wdata = (wr_cnt == 0) ? acc_new[15:0] : (acc_new >> 16);
+                mem_wdata = (wr_cnt == 0) ? wr_acc[15:0] : {{(16-LOG_N){1'b0}}, wr_acc[LOG_N+15:16]}; //spyglass not warning
             end
-            if (wr_cnt != acc_last_wr) begin
-                next_state = ACC_WR;
-            end else begin
-                next_state = (last_pix) ? DONE : ACC_RD;
-            end
+            //if (wr_cnt != acc_last_wr) begin
+            //    next_state = ACC_WR;
+            //end else begin
+            //    next_state = (last_pix) ? DONE : ACC_RD;
+            //end
+            next_state = (wr_cnt != acc_last_wr) ? ACC_WR : acc_after_wr_state;
+            //wire [3:0] acc_after_wr_state = (last_pix) ? DONE : (rd_done) ? ACC_W : ACC_RD;
+            //last pix go DONE, rd_done go WRITE or READ
         end
         DONE: begin
             done = 1;
@@ -290,7 +331,9 @@ end
 
 //pixel cnt SUM and ACC state
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        pix_cnt <= 0;
+    end else if (start_accept) begin
         pix_cnt <= 0;
     end else if ((state == SUM) || ((state == ACC_WR) && (wr_cnt == acc_last_wr))) begin
         pix_cnt <= (last_pix) ? 0 : (pix_cnt + 1);
@@ -307,18 +350,22 @@ always @(posedge clk) begin
         rd_r1 <= 0;
         rd_c1 <= 0;
         rd_item1 <= 0;
+        rd_acc1 <= 0;
     end else begin
         rd_v1 <= ((state == SUM) || (state == DET_RD) || (state == ACC_RD)) ? 1 : 0;
         rd_sub1 <= sub_cnt;
         rd_r1 <= r_cnt;
         rd_c1 <= c_cnt;
         rd_item1 <= item_cnt;
+        rd_acc1 <= (state == ACC_RD) ? 1 : 0;  //12/18 last read -> reg cycle
     end
 end
 
 //sum
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        sum_reg <= 0;
+    end else if (start_accept) begin
         sum_reg <= 0;
     end else if (rd_v1 && ((state == SUM) || (state == SUM_W))) begin
         sum_reg <= sum_reg + mem_rdata;
@@ -327,7 +374,10 @@ end
 
 //window position
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        ly <= 1;
+        lx <= 1;
+    end else if (start_accept) begin
         ly <= 1;
         lx <= 1;
     end else if (state == DET_CMP) begin
@@ -341,7 +391,11 @@ always @(posedge clk) begin
 end
 //2x2/row/col cnt: sub 0~3 -> row 0~2 -> col 0~2
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        sub_cnt <= 0;
+        r_cnt <= 0;
+        c_cnt <= 0;
+    end else if (start_accept) begin
         sub_cnt <= 0;
         r_cnt <= 0;
         c_cnt <= 0;
@@ -388,20 +442,60 @@ always @(posedge clk) begin
     end
 end
 
-//最暗的star
+//最暗的star 16 stage mux
+//always @(*) begin
+//    min_idx = 0;
+//    min_p = cur_p[0];
+//    for (i = 1; i < N_STAR; i = i + 1) begin
+//        if (cur_p[i] < min_p) begin
+//            min_idx = i;
+//            min_p = cur_p[i];
+//        end
+//    end
+//end
+
+//---------------12/18: change to compare tree 16/8/4/2/1---------------//
+//4 stage mux
+//cur_p = {5,3,3,8}
+//tree          [0] p=3 i=1
+//      [1]             [2]
+//    p=3 i=1         p=3 i=2
+//  [3]     [4]     [5]     [6]
+//p=5 i=0 p=3 i=1 p=3 i=2 p=8 i=3
+
+localparam T_SIZE = 2 * N_STAR - 1;
+reg [17:0] t_p [0:T_SIZE-1];    //dimmest value
+reg [4:0] t_i [0:T_SIZE-1];     //index
+integer k;
 always @(*) begin
-    min_idx = 0;
-    min_p = cur_p[0];
-    for (i = 1; i < N_STAR; i = i + 1) begin
-        if (cur_p[i] < min_p) begin
-            min_idx = i;
-            min_p = cur_p[i];
+    for (k = 0; k < N_STAR; k = k + 1) begin  //iter 16
+        t_p[N_STAR - 1 + k] = cur_p[k]; //record value
+        t_i[N_STAR - 1 + k] = k;    //record index
+    end
+    for (k = 0; k < N_STAR - 1; k = k + 1) begin //15 compare
+        if (t_p[2*(N_STAR-2-k)+2] < t_p[2*(N_STAR-2-k)+1]) begin
+            t_p[N_STAR-2-k] = t_p[2*(N_STAR-2-k)+2];
+            t_i[N_STAR-2-k] = t_i[2*(N_STAR-2-k)+2];
+        end else begin
+            t_p[N_STAR-2-k] = t_p[2*(N_STAR-2-k)+1];
+            t_i[N_STAR-2-k] = t_i[2*(N_STAR-2-k)+1];
         end
     end
+    min_p = t_p[0];
+    min_idx = t_i[0];
 end
+//---------------12/18: change to compare tree 16/8/4/2/1---------------//
+
 //star table
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        for (i = 0; i < N_STAR; i = i + 1) begin
+            cur_y[i] <= 0;
+            cur_x[i] <= 0;
+            cur_p[i] <= 0;
+        end
+        cur_n <= 0;
+    end else if (start_accept) begin
         for (i = 0; i < N_STAR; i = i + 1) begin
             cur_y[i] <= 0;
             cur_x[i] <= 0;
@@ -441,7 +535,10 @@ end
 //vote cnt: j inner, i outer
 //=for loop i -> {j}
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        vi <= 0;
+        vj <= 0;
+    end else if (start_accept) begin
         vi <= 0;
         vj <= 0;
     end else if (state == VOTE) begin
@@ -451,7 +548,9 @@ always @(posedge clk) begin
 end
 //直方圖: +1 at vote, clear after SHIFT
 always @(posedge clk) begin
-    if (!rst_n || (state == SHIFT)) begin
+    if (!rst_n) begin
+        for (i = 0; i < H_SIZE; i = i + 1) hist[i] <= 0;
+    end else if (state == SHIFT) begin
         for (i = 0; i < H_SIZE; i = i + 1) hist[i] <= 0;
     end else if ((state == VOTE) && v_ok) begin
         hist[v_idx] <= hist[v_idx] + 1;
@@ -459,7 +558,11 @@ always @(posedge clk) begin
 end
 //peak scan: h_idx and (hy, hx)
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        h_idx <= 0;
+        hy <= 0;
+        hx <= 0;
+    end else if (start_accept) begin
         h_idx <= 0;
         hy <= 0;
         hx <= 0;
@@ -471,7 +574,11 @@ always @(posedge clk) begin
 end
 //peak: first max
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        best <= 0;
+        best_hy <= 0;
+        best_hx <= 0;
+    end else if (start_accept) begin
         best <= 0;
         best_hy <= 0;
         best_hx <= 0;
@@ -498,14 +605,18 @@ end
 
 //acc item/write cnt
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        item_cnt <= 0;
+    end else if (start_accept) begin
         item_cnt <= 0;
     end else if (state == ACC_RD) begin
         item_cnt <= (item_cnt == acc_last_item) ? 0 : (item_cnt + 1);
     end
 end
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        wr_cnt <= 0;
+    end else if (start_accept) begin
         wr_cnt <= 0;
     end else if (state == ACC_WR) begin
         wr_cnt <= (wr_cnt == acc_last_wr) ? 0 : (wr_cnt + 1);
@@ -517,12 +628,47 @@ always @(posedge clk) begin
         val_reg <= 0;
         accl_reg <= 0;
         acch_reg <= 0;
-    end else if (rd_v1 && ((state == ACC_RD) || (state == ACC_W))) begin
+    end else if (rd_v1 && rd_acc1) begin  //rd_acc1 read -> reg
         case (rd_item1)
             2'd0: val_reg <= mem_rdata;
             2'd1: accl_reg <= mem_rdata;
             default: acch_reg <= mem_rdata;
         endcase
+    end
+end
+
+wire [LOG_N+15:0] acc_new = acc_old + val_reg;
+//---------------12/18 pipeline mode--------------------//
+//last item read at t -> data in regs at t+2 -> copy to write buffer
+always @(posedge clk) begin
+    if (!rst_n) begin
+        acc_l1 <= 0;
+        acc_l2 <= 0;
+    end else begin
+        acc_l1 <= ((state == ACC_RD) && (item_cnt == acc_last_item)) ? 1 : 0;
+        acc_l2 <= acc_l1;
+    end
+end
+always @(posedge clk) begin
+    if (!rst_n) begin
+        wr_reg <= 0;
+        wr_acc <= 0;
+    end else if (acc_l2) begin //acc_l1 read -> reg / acc_l2 compute done and store into write buf
+        wr_reg <= val_reg;
+        wr_acc <= acc_new;
+    end
+end
+
+always @(posedge clk) begin
+    if (!rst_n) begin
+        rd_pix <= 0;
+        rd_done <= 0;
+    end else if (start_accept) begin
+        rd_pix <= 0;
+        rd_done <= 0;
+    end else if ((state == ACC_RD) && (item_cnt == acc_last_item)) begin
+        rd_pix <= rd_last ? rd_pix : (rd_pix + 1);
+        rd_done <= rd_last;
     end
 end
 

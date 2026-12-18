@@ -232,7 +232,9 @@ assign busy = (state != IDLE) ? 1 : 0;
 
 //pass
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        pass <= PS_BIAS;
+    end else if (start_accept) begin
         pass <= PS_BIAS;
     end else if (pass_end && ((pass == PS_BIAS) || (pass == PS_DARK))) begin
         pass <= pass + 1;   //BIAS -> DARK -> SUM
@@ -281,7 +283,9 @@ end
 
 //pixel cnt
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        pix_cnt <= 0;
+    end else if (start_accept) begin
         pix_cnt <= 0;
     end else if (pix_end) begin
         pix_cnt <= (last_pix) ? 0 : (pix_cnt + 1);
@@ -291,7 +295,9 @@ always @(posedge clk) begin
 end
 //item cnt
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        item_cnt <= 0;
+    end else if (start_accept) begin
         item_cnt <= 0;
     end else if (state == RD) begin
         item_cnt <= (item_cnt == last_item) ? 0 : (item_cnt + 1);
@@ -301,7 +307,9 @@ always @(posedge clk) begin
 end
 //write cnt
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        wr_cnt <= 0;
+    end else if (start_accept) begin
         wr_cnt <= 0;
     end else if (state == WR) begin
         wr_cnt <= (wr_cnt == last_wr) ? 0 : (wr_cnt + 1);
@@ -311,7 +319,13 @@ always @(posedge clk) begin
 end
 //div cnt
 always @(posedge clk) begin
-    if (!rst_n || start_accept || divc_end) begin
+    if (!rst_n) begin
+        div_idx <= 0;
+        div_c <= 0;
+    end else if (start_accept) begin
+        div_idx <= 0;
+        div_c <= 0;
+    end else if (divc_end) begin
         div_idx <= 0;
         div_c <= 0;
     end else if ((state == DIVC_WAIT) && div_done) begin
@@ -417,7 +431,9 @@ end
 
 //accumulator: PS_SUM add fc, then replace sum with 2^30/avg
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        for (i = 0; i < ACC_NUM; i = i + 1) acc_arr[i] <= 0;
+    end else if (start_accept) begin
         for (i = 0; i < ACC_NUM; i = i + 1) acc_arr[i] <= 0;
     end else if (proc_en && (pass == PS_SUM) && (proc_item != 0)) begin
         acc_arr[flat_idx * 3 + color] <= acc_arr[flat_idx * 3 + color] + fc;
@@ -427,7 +443,9 @@ always @(posedge clk) begin
 end
 //accumulator: PS_MF add mf per color, then store inv2
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        for (i = 0; i < 3; i = i + 1) acc2_arr[i] <= 0;
+    end else if (start_accept) begin
         for (i = 0; i < 3; i = i + 1) acc2_arr[i] <= 0;
     end else if ((state == WR) && (pass == PS_MF)) begin
         acc2_arr[color] <= acc2_arr[color] + med;

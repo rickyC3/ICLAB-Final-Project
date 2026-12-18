@@ -191,7 +191,9 @@ end
 
 //pixel cnt
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        pix_cnt <= 0;
+    end else if (start_accept) begin
         pix_cnt <= 0;
     end else if (pix_end) begin
         pix_cnt <= (last_pix) ? 0 : (pix_cnt + 1);
@@ -201,7 +203,9 @@ always @(posedge clk) begin
 end
 //item cnt
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        item_cnt <= 0;
+    end else if (start_accept) begin
         item_cnt <= 0;
     end else if (state == RD) begin
         item_cnt <= (item_cnt == last_item) ? 0 : (item_cnt + 1);
@@ -211,7 +215,9 @@ always @(posedge clk) begin
 end
 //write cnt
 always @(posedge clk) begin
-    if (!rst_n || start_accept) begin
+    if (!rst_n) begin
+        wr_cnt <= 0;
+    end else if (start_accept) begin
         wr_cnt <= 0;
     end else if (state == WR) begin
         wr_cnt <= (wr_cnt == 2'd2) ? 0 : (wr_cnt + 1);
